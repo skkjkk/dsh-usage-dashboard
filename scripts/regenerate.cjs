@@ -19,13 +19,17 @@ const PACKAGE_ID = existingPkg.name || '@skkjkk/dsh-usage-dashboard'
 
 // ---------- pricing: CSV → src/core/pricing.js + lib/core/pricing.js ----------
 // 计费标准 = pricing/vibe-usage-model-pricing-extended.csv（CNY 直接定价，无需 × 7）。
-// 列：模型,厂商,输入(¥/M),输出(¥/M),缓存读取(¥/M)。
+// 列：模型,厂商,输入(¥/M),输出(¥/M),缓存读取(¥/M),[缓存写入(¥/M)]。
+// 第 6 列（缓存写入价）是**可选**的：留空 = 沿用「缓存写入按基础输入价计费」的历史口径；
+// 填了值 = 该模型的缓存写入按这个价计（例如 MiniMax-M3.1-Flash 的 ¥1.25/M，
+// 官方把它单列成一档，不等于输入价 ¥1.00/M）。
 // multiplier 只用于旧版 USD CSV 回退：该文件的单价是 $/M，必须 × 7 才是 ¥/M。
 // 少了这一步不会报任何错，只会把历史价格整体缩到 1/7，所以它由下面的自检钉住。
 function parsePricingCsv(text, multiplier) {
   const scale = Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim())
   const prices = {}
+  const cacheWrite = {}
   const emptyCache = []
   for (let i = 1; i < lines.length; i++) {
     const parts = lines[i].split(',').map((s) => s.replace(/^"|"$/g, '').trim())
@@ -38,8 +42,14 @@ function parsePricingCsv(text, multiplier) {
     prices[parts[0]] = [
       r6(num(parts[2]) * scale), r6(num(parts[3]) * scale), r6(num(parts[4]) * scale)
     ]
+    // 第 6 列：缓存写入价。只在**显式填了值**时登记；留空则由引擎回退到输入价
+    // （历史口径）。注意「显式 0」与「留空」语义不同：显式 0 = 官方确认缓存写入免费，
+    // 留空 = 没核到官方价 / 沿用输入价口径。
+    if (parts.length >= 6 && parts[5] !== '') {
+      cacheWrite[parts[0]] = r6(num(parts[5]) * scale)
+    }
   }
-  return { prices, emptyCache }
+  return { prices, cacheWrite, emptyCache }
 }
 // 自检：回退分支的 ×7 是纯算术，必须在构建期就能失败，而不是等用户看到 1/7 的费用。
 {
@@ -50,6 +60,19 @@ function parsePricingCsv(text, multiplier) {
   }
   const direct = parsePricingCsv(sample, 1).prices['gpt-5']
   if (direct[0] !== 1.25) throw new Error('CNY pricing must not be scaled, got ' + JSON.stringify(direct))
+}
+// 自检：缓存写入价列的「留空 vs 显式 0」必须区分开，否则「官方免费」会被当成「没核到价」。
+{
+  const sample = [
+    '模型,厂商,输入($/M),输出($/M),缓存读取($/M),缓存写入($/M)',
+    'with-write,MiniMax,1,4,0.1,1.25',
+    'no-write,MiniMax,1,4,0.1,',
+    'zero-write,MiniMax,1,4,0.1,0'
+  ].join('\n')
+  const { cacheWrite } = parsePricingCsv(sample, 1)
+  if (cacheWrite['with-write'] !== 1.25) throw new Error('cache-write price must be parsed, got ' + cacheWrite['with-write'])
+  if ('no-write' in cacheWrite) throw new Error('an empty cache-write column must NOT register a cache-write price')
+  if (cacheWrite['zero-write'] !== 0) throw new Error('an explicit 0 cache-write price must be kept as 0')
 }
 function pricingSource() {
   // 优先使用 CNY 格式的 extended CSV；若不存在则回退到旧版 USD CSV（× 7）
@@ -68,7 +91,7 @@ function pricingSource() {
     } catch {}
   }
   if (!text) throw new Error('pricing CSV not found (expected pricing/vibe-usage-model-pricing-extended.csv or pricing/vibe-usage-model-pricing.csv)')
-  const { prices, emptyCache } = parsePricingCsv(text, multiplier)
+  const { prices, cacheWrite, emptyCache } = parsePricingCsv(text, multiplier)
   const vendors = {}
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim())
   for (let i = 1; i < lines.length; i++) {
@@ -84,6 +107,10 @@ function pricingSource() {
   // 提示「费用可能低估」，而不是把未知当成已知（审计 F23）。
   const unknownCache = emptyCache.slice().sort()
   const ubody = unknownCache.map((k) => JSON.stringify(k)).join(',\n  ')
+  // 缓存写入价（CSV 第 6 列）：只登记**显式填了值**的模型。表里没有的模型沿用历史口径
+  // 「缓存写入按输入价计费」（rollup.js 的 costCache 公式）。
+  const cwKeys = Object.keys(cacheWrite).sort()
+  const cwbody = cwKeys.map((k) => JSON.stringify(k) + ':' + cacheWrite[k]).join(',\n  ')
   const src = '// 定价与厂商表：由 scripts/regenerate.cjs 从 pricing/vibe-usage-model-pricing-extended.csv 生成（CNY 直接定价）。\n' +
     '// 请勿手改；更新定价请改 CSV 后运行 npm run build。\n' +
     'export const PRICES = {\n  ' + body + '\n}\n\n' +
@@ -91,10 +118,15 @@ function pricingSource() {
     'export const VENDORS = {\n  ' + vbody + '\n}\n\n' +
     '// 缓存读取（命中）价**未知**的模型：CSV 第 5 列为空（未核到官方价）。它们在 PRICES 里是 0，\n' +
     '// 但这里显式记录，让 UI 能把「未知」与「确实为 ¥0（免费模型）」分开提示（审计 F23）。\n' +
-    'export const CACHE_PRICE_UNKNOWN = new Set([' + (ubody ? '\n  ' + ubody + '\n' : '') + '])\n'
+    'export const CACHE_PRICE_UNKNOWN = new Set([' + (ubody ? '\n  ' + ubody + '\n' : '') + '])\n\n' +
+    '// 缓存**写入**价（¥/M，CSV 第 6 列）：只有官方把缓存写入单列成一档、且我们核到了价的\n' +
+    '// 模型才在这里登记（如 MiniMax-M3.1-Flash：输入 ¥1/M、缓存写入 ¥1.25/M）。\n' +
+    '// **表里没有 = 沿用历史口径「缓存写入按基础输入价计费」**，不是「免费」。\n' +
+    'export const CACHE_WRITE_PRICES = {\n  ' + (cwbody ? cwbody + '\n' : '') + '}\n'
   fs.writeFileSync(path.join(root, 'src', 'core', 'pricing.js'), src)
   fs.writeFileSync(path.join(outDir, 'core', 'pricing.js'), src)
-  console.log('pricing models:', Object.keys(prices).length, ' vendors:', Object.keys(vendors).length)
+  console.log('pricing models:', Object.keys(prices).length, ' vendors:', Object.keys(vendors).length,
+    ' cache-write:', cwKeys.length)
   if (emptyCache.length) {
     // 不是构建失败：空列确实可能没有独立缓存价（或该 API 不提供缓存）。但必须可见——
     // 这些行按 0 计费而模型仍算「已匹配」，覆盖率不下降，费用静默低估（审计 F23）。

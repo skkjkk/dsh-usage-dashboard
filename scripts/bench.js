@@ -154,7 +154,9 @@ function legacyProcessSession(events, lo, hi, modelSet, gran) {
           if (pr) {
             costIn = inp * pr.p[0] / 1e6
             costOut = otp * pr.p[1] / 1e6
-            costCache = (cr * pr.p[2] + cw * pr.p[0]) / 1e6
+            // 缓存写入价：有独立价（CSV 第 6 列）就用它，否则沿用输入价口径
+            const cwPrice = pr.cacheWrite !== null && pr.cacheWrite !== undefined ? pr.cacheWrite : pr.p[0]
+            costCache = (cr * pr.p[2] + cw * cwPrice) / 1e6
           }
           let mm = out.models.get(model)
           if (!mm) {
@@ -428,7 +430,11 @@ function legacyDetail(sessions, req) {
       const cr = num(usage.cacheReadTokens)
       const cw = num(usage.cacheWriteTokens)
       let cost = 0
-      if (pr) cost = (inp * pr.p[0] + otp * pr.p[1] + cr * pr.p[2] + cw * pr.p[0]) / 1e6
+      if (pr) {
+        // 缓存写入价：有独立价（CSV 第 6 列）就用它，否则沿用输入价口径
+        const cwPrice = pr.cacheWrite !== null && pr.cacheWrite !== undefined ? pr.cacheWrite : pr.p[0]
+        cost = (inp * pr.p[0] + otp * pr.p[1] + cr * pr.p[2] + cw * cwPrice) / 1e6
+      }
       const gk = bucketKey(t, gran)
       const key = gk + '|' + model + '|' + cwd
       let b = bucketMap.get(key)
@@ -1563,10 +1569,10 @@ console.log('\n[0l] provider 作用域 / 市场后缀归一（global: · cn: · 
   assertEq('scopedPos.cnHy4', priceFor('cn:hy4-preview').matched, 'hy4-preview')
   assertEq('scopedPos.hy4', priceFor('hy4-preview').p[0], 5.838, 1e-9)
   // `-free` 剥离后落到基座行（口径：按去掉 -free 的模型计价）。
-  // 基座是收费的（space-bunny，上游 opencode-go 0.15/0.6/0.03 USD ×7）还是免费的
+  // 基座是收费的（space-bunny = MiniMax M3.1 Flash 的路由别名）还是免费的
   // （ling-3.1-flash）都走同一条规则，两种情形都要有断言。
   assertEq('scopedPos.spaceBunnyFree', priceFor('space-bunny-free').matched, 'space-bunny')
-  assertEq('scopedPos.spaceBunnyFreePaid', priceFor('space-bunny-free').p[0], 1.05, 1e-9)
+  assertEq('scopedPos.spaceBunnyFreePaid', priceFor('space-bunny-free').p[0], 1, 1e-9)
   assertEq('scopedPos.lingFreeZero', priceFor('ling-3.1-flash-free').p[0], 0, 1e-9)
   // C3：agnes-3.0-flash 改为官方**当前价**（免费）——显式 0 表示「已知为 ¥0」，
   // 与同一 CSV 里 agnes-2.0/2.5-flash 的口径一致（`-free` 基座那条规则另算）。
@@ -1596,6 +1602,54 @@ console.log('\n[0l] provider 作用域 / 市场后缀归一（global: · cn: · 
   assertEq('scoped.foldCost', u.totals.cost, 0.7 + 3.5 + 0.07, 1e-9)
   assertEq('scoped.coverage', u.meta.pricing.coverage, 100)
   console.log('  provider-scope / market-suffix pricing OK (' + scoped.length + ' scoped ids + DeepSeek path + 7 negative guards + fold)')
+}
+
+console.log('\n[4b] MiniMax-M3.1-Flash / space-bunny 价目与「缓存写入独立价」')
+{
+  // 官方价（platform.minimax.cn/docs/pricing/overview，2026-10-23 核）：
+  //   输入 ¥1.00/M、输出 ¥4.00/M、缓存读取 ¥0.10/M、缓存写入 ¥1.25/M
+  // space-bunny 是 M3.1 Flash 的路由别名（workbuddy / workbuddy2api-cn 都在报它）。
+  for (const id of ['minimax-m3.1-flash', 'MiniMax-M3.1-Flash', 'minimax-m3.1-flash-free']) {
+    const r = priceFor(id)
+    assertEq('m31.' + id + '.matched', r && r.matched, id === 'minimax-m3.1-flash' ? 'minimax-m3.1-flash' : 'minimax-m3.1-flash')
+    assertEq('m31.' + id + '.in', r.p[0], 1, 1e-9)
+    assertEq('m31.' + id + '.out', r.p[1], 4, 1e-9)
+    assertEq('m31.' + id + '.cacheRead', r.p[2], 0.1, 1e-9)
+    assertEq('m31.' + id + '.cacheWrite', r.cacheWrite, 1.25, 1e-9)
+    assertEq('m31.' + id + '.cacheUnknown', r.cacheUnknown, false)
+  }
+  // provider 作用域：cn:minimax-m3.1-flash / cn:space-bunny 必须命中同一价目
+  assertEq('m31.scoped.cn', priceFor('cn:minimax-m3.1-flash').matched, 'minimax-m3.1-flash')
+  assertEq('m31.scoped.spaceBunny', priceFor('cn:space-bunny').matched, 'space-bunny')
+  // space-bunny 与 M3.1 Flash 同价（它是别名，不是独立型号）
+  assertEq('m31.spaceBunny.in', priceFor('space-bunny').p[0], 1, 1e-9)
+  assertEq('m31.spaceBunny.cacheWrite', priceFor('space-bunny').cacheWrite, 1.25, 1e-9)
+  // 厂商归类不再是「未知」
+  assertEq('m31.vendor', priceFor('space-bunny').matched, 'space-bunny')
+
+  // 没有独立缓存写入价的模型 → cacheWrite 为 null（**不是 0**），计费回退到输入价
+  assertEq('m31.fallback.null', priceFor('gpt-5').cacheWrite, null)
+  assertEq('m31.fallback.input', priceFor('gpt-5').p[0], 8.75, 1e-9)
+
+  // 端到端：缓存写入按**独立价**计，而不是输入价
+  //   1M 输入 + 1M 输出 + 1M 缓存读 + 1M 缓存写
+  //   = 1×1 + 1×4 + 1×0.1 + 1×1.25 = 6.35
+  const bj = (d, h) => Date.UTC(2026, 8, d, h - 8, 0)
+  const roll = foldSession([
+    { type: 'assistant/message', time: bj(14, 10), data: { turn: 0, step: 0, usage: { inputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 1e6, cacheWriteTokens: 1e6 }, message: { source: { model: 'minimax-m3.1-flash' } } } }
+  ])
+  roll.id = 'm31'; roll.cwd = 'D:/m31'; roll.projectTitle = 'm31'
+  const u = queryUsage([roll], { range: 'custom', from: bj(14, 0), to: bj(14, 23) }, {})
+  assertEq('m31.foldCost', u.totals.cost, 1 + 4 + 0.1 + 1.25, 1e-9)
+  assertEq('m31.coverage', u.meta.pricing.coverage, 100)
+  // 定价行必须带上缓存写入价，前端才能显示这一维度
+  const row = u.meta.pricing.rows.find((r) => r.model === 'minimax-m3.1-flash')
+  assertEq('m31.row.cacheWrite', row.cacheWrite, 1.25, 1e-9)
+  // 反向断言：按**输入价**计的旧口径会算成 6.1（1+4+0.1+1）→ 必须是 6.35
+  if (Math.abs(u.totals.cost - 6.35) < 1e-9) { /* expected */ } else {
+    throw new Error('cache-write must use the independent price (1.25), got ' + u.totals.cost)
+  }
+  console.log('  MiniMax-M3.1-Flash / space-bunny pricing + cache-write price OK')
 }
 
 console.log('\n[5] fork-seed 切断与 usage 重放去重（token-monitor 对照修复）')

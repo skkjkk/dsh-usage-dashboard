@@ -2,6 +2,37 @@
 
 All notable changes to `@skkjkk/dsh-usage-dashboard` are documented here.
 
+## [0.3.23] - 2026-10-23
+
+### MiniMax-M3.1-Flash 补录 + 新增「缓存写入」计费维度（`CACHE_FORMAT_VERSION` 20 → 21）
+
+> 依据 [MiniMax 开放平台定价概览](https://platform.minimax.cn/docs/pricing/overview)（**人民币直取**，
+> 不经美元换算；国际站同表 $0.15/$0.60/$0.015 自洽）。逐条出处见
+> [pricing/PRICING_VERIFICATION_REPORT.md](pricing/PRICING_VERIFICATION_REPORT.md) §5。
+
+- **`minimax-m3.1-flash` 补录**：官方价 **输入 ¥1.00 / 输出 ¥4.00 / 缓存读取 ¥0.10**。此前该 id
+  **完全未收录** → 本机所有 M3.1-Flash 调用（`hcnsec` / `qoder` 在报）计 ¥0。
+- **`space-bunny` 改为同一价目**：它是 M3.1 Flash 的**路由别名**（`workbuddy` / `workbuddy2api-cn`
+  在报 `space-bunny` / `cn:space-bunny`），原值是按上游 opencode-go 的 USD 价（×7）推的
+  ¥1.05/4.2/0.21、厂商写作「未知」→ 现为 **¥1 / ¥4 / ¥0.1**，厂商 **MiniMax**。
+- **新增第 4 个计费维度「缓存写入」**：MiniMax 官方把缓存写入**单列成一档**（**¥1.25/M**，
+  **≠ 输入价 ¥1/M**），而历史口径是「缓存写入一律按基础输入价计」。因此：
+  - 定价 CSV 增加**可选的第 6 列**「缓存写入(¥/M)」；
+  - 生成表新增 `CACHE_WRITE_PRICES`（**只登记显式填值**的模型）；
+  - 引擎 `priceFor().cacheWrite` 三态：有值 = 用它 / **`null` = 没有独立价，沿用输入价口径** /
+    `0` = 官方确认免费。**「表里没有」≠「免费」**——把缺失当 0 会把费用算低。
+  - 计费公式：`costCache = cr*p[2] + cw*cwPrice`。
+  - 缓存**读取**价（第 5 列）的三态语义**完全不变**且与本维度互不影响（第 5 列空 = 未核到官方价
+    → 进 `CACHE_PRICE_UNKNOWN` + UI 弹「费用可能低估」；显式 0 = 已知免费）。
+- **前端**：定价弹层新增「缓存写」列，**仅在确有模型有独立价时出现**（否则给 295 行各加一列
+  同输入价没有意义）。
+- **守卫**：新增 `test/pricing-cache-write.test.js`（6 条，含「按输入价计会得到 1.0、按独立价计
+  必须是 1.25」的反向断言）+ bench `[4b]` + 构建期自检（CSV「留空 vs 显式 0」的区分）+
+  渲染快照 `test/snapshots/pricing-popup-cache-write.txt`。
+- **未改**：老型号 `minimax-m3` / `minimax-m2.7` 等价格不动（官方 M3 的「≤512k 输入 tokens 永久
+  五折」档 ¥2.10/¥8.40 与现表一致）；M3.1-Flash 的 **>512k 阶梯档不落表**——插件拿不到 prompt
+  长度分布，阶梯计价未实现（见 AGENTS tripwire），故取基础档并在报告记明。
+
 ## [0.3.22] - 2026-10-15
 
 ### CI 修复：peer 下限抬得过高导致 `npm ci` ERESOLVE

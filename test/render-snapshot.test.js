@@ -139,6 +139,35 @@ test('渲染快照：KPI + 筛选器', () => {
     '没有实际低估时徽标不渲染')
 })
 
+test('渲染快照：定价弹层的「缓存写」列（仅在存在独立价时出现）', () => {
+  // 有独立缓存写入价的模型 → 多一列，并显示自己的价
+  const withWrite = snapshot('pricing-popup-cache-write', h(primitives.PricingPopup, {
+    pricing: {
+      coverage: 100,
+      rows: [
+        { model: 'minimax-m3.1-flash', matched: 'minimax-m3.1-flash', p: [1, 4, 0.1], cacheUnknown: false, cacheWrite: 1.25 },
+        { model: 'gpt-5', matched: 'gpt-5', p: [8.75, 70, 0.875], cacheUnknown: false, cacheWrite: null }
+      ],
+      cacheUnknownUsed: [],
+      cacheUnknownTokens: 0
+    }
+  }))
+  assert.match(withWrite, /缓存写/, '有独立缓存写入价时必须显示这一列')
+  assert.match(withWrite, /¥1\.25\/M/, '独立缓存写入价必须显示自己的数值')
+  assert.match(withWrite, /¥8\.75\/M/, '没有独立价的模型按输入价显示')
+
+  // 全部模型都没有独立缓存写入价 → 不加这一列（避免给 295 行各加一列同输入价）
+  const withoutWrite = renderToStaticMarkup(h(primitives.PricingPopup, {
+    pricing: {
+      coverage: 100,
+      rows: [{ model: 'gpt-5', matched: 'gpt-5', p: [8.75, 70, 0.875], cacheUnknown: false, cacheWrite: null }],
+      cacheUnknownUsed: [],
+      cacheUnknownTokens: 0
+    }
+  }))
+  assert.doesNotMatch(withoutWrite, /缓存写/, '没有独立缓存写入价时不该出现这一列')
+})
+
 test('渲染快照：趋势与热力图', () => {
   const html = snapshot('trend', h(TrendChart, { buckets: usage.buckets, granularity: usage.granularity }))
   assert.match(html, /dd-chart/)

@@ -1,4 +1,4 @@
-模型,厂商,输入(￥/M),输出(￥/M),缓存读取(￥/M)
+模型,厂商,输入(￥/M),输出(￥/M),缓存读取(￥/M),缓存写入(￥/M)
 claude-3-haiku,Anthropic,1.75,8.75,0.21
 claude-3-opus,Anthropic,105,525,10.5
 claude-3.5-haiku,Anthropic,5.6,28,0.56
@@ -185,6 +185,7 @@ minimax-m2.5,MiniMax,2.1,8.4,0.42
 minimax-m2.7,MiniMax,2.1,8.4,0.42
 minimax-m2.7-highspeed,MiniMax,4.2,16.8,0.84
 minimax-m3,MiniMax,2.1,8.4,0.42
+minimax-m3.1-flash,MiniMax,1,4,0.1,1.25
 codestral-2508,Mistral AI,2.1,6.3,0.21
 ministral-14b-2512,Mistral AI,1.4,1.4,0.14
 ministral-3b-2512,Mistral AI,0.7,0.7,0.07
@@ -288,7 +289,7 @@ ling-3.1-flash,inclusionAI,0,0,0
 nemotron-3.5-lightning,Nvidia,0,0,0
 sensenova-6.7-flash-lite,SenseNova,0,0,0
 sensenova-6.8-flash-lite,SenseNova,0,0,0
-space-bunny,未知,1.05,4.2,0.21
+space-bunny,MiniMax,1,4,0.1,1.25
 x-preview-f,未知,0,0,0
 sakana-namazu,Sakana,6.65,28,1.05
 spark-x2.5,iFlytek,1.6,6,0.24

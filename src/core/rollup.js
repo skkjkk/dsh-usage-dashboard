@@ -15,7 +15,7 @@
 // All functions are pure: deterministic input → deterministic output.
 
 // 定价表：由 scripts/regenerate.cjs 从 pricing/vibe-usage-model-pricing.csv 生成（USD × 7 → ¥/M tokens），见 ./pricing.js
-import { PRICES, VENDORS, CACHE_PRICE_UNKNOWN } from './pricing.js'
+import { PRICES, VENDORS, CACHE_PRICE_UNKNOWN, CACHE_WRITE_PRICES } from './pricing.js'
 import { BusinessException } from './errors.js'
 
 const hasOwn = (table, key) => Object.prototype.hasOwnProperty.call(table, key)
@@ -90,6 +90,7 @@ function buildLowerIndex(table) {
 
 const PRICES_LC = buildLowerIndex(PRICES)
 const VENDORS_LC = buildLowerIndex(VENDORS)
+const CACHE_WRITE_LC = buildLowerIndex(CACHE_WRITE_PRICES)
 
 // 长上下文阶梯价：qwen3-coder / doubao-seed-pro / gemini-* 等系列超出阈值后换档计价，
 // 但 CSV 只给基础档，事件也带不出 prompt 长度分布——按基础档计价会低估大上下文调用，
@@ -170,16 +171,32 @@ function priceForExact(id) {
   return null
 }
 
+// 缓存**写入**价（¥/M）：官方把缓存写入单列成一档的模型（CSV 第 6 列）才有独立价，
+// 其余沿用历史口径「按基础输入价计费」。注意「表里没有」≠「免费」。
+// 返回 null 表示没有独立价（调用方回退到输入价）。
+function cacheWritePriceFor(matchedId) {
+  const key = tableKey(CACHE_WRITE_PRICES, CACHE_WRITE_LC, matchedId)
+  return key === null ? null : CACHE_WRITE_PRICES[key]
+}
+
 // 模型 → 定价；未匹配返回 null（不计费）。
 // 依次尝试 modelIdCandidates 的每个候选（原样 → 剥 provider 作用域 → 剥市场后缀）。
 // `cacheUnknown` 表示该模型在 CSV 里没有缓存读取价（第 5 列为空）：PRICES 里仍是 0
 // 参与计费，但调用方必须能把它与「官方价确实是 ¥0」区分开（审计 F23）。
+// `cacheWrite` 是缓存写入价（¥/M）：CSV 第 6 列有值时用它，否则为 null（调用方按输入价计）。
 export function priceFor(model) {
   const id = String(model || '')
   if (!id) return null
   for (const cand of modelIdCandidates(id)) {
     const hit = priceForExact(cand)
-    if (hit !== null) return { matched: hit, p: PRICES[hit], cacheUnknown: CACHE_PRICE_UNKNOWN.has(hit) }
+    if (hit !== null) {
+      return {
+        matched: hit,
+        p: PRICES[hit],
+        cacheUnknown: CACHE_PRICE_UNKNOWN.has(hit),
+        cacheWrite: cacheWritePriceFor(hit)
+      }
+    }
   }
   return null
 }
@@ -277,13 +294,22 @@ export function priceForAt(model, t) {
       peak: [ds.in[1], ds.out[1], ds.cache[1]],
       off: [ds.in[0], ds.out[0], ds.cache[0]],
       ds: true,
-      cacheUnknown: false
+      cacheUnknown: false,
+      // DeepSeek 两个型号没有独立的缓存写入价 → 沿用「按输入价计」的历史口径
+      cacheWrite: null
     }
   }
   // 峰谷价生效前：回退到该型号对应的历史 CSV 行（保证旧事件不被新价重算）
   if (dsKey) {
     const legacyId = DS_CSV_LEGACY[dsKey]
-    if (hasOwn(PRICES, legacyId)) return { matched: legacyId, p: PRICES[legacyId], cacheUnknown: CACHE_PRICE_UNKNOWN.has(legacyId) }
+    if (hasOwn(PRICES, legacyId)) {
+      return {
+        matched: legacyId,
+        p: PRICES[legacyId],
+        cacheUnknown: CACHE_PRICE_UNKNOWN.has(legacyId),
+        cacheWrite: cacheWritePriceFor(legacyId)
+      }
+    }
   }
   return priceFor(id)
 }
@@ -896,7 +922,10 @@ function foldAppendBody(r, ev) {
         if (pr) {
           costIn = inp * pr.p[0] / 1e6
           costOut = otp * pr.p[1] / 1e6
-          costCache = (cr * pr.p[2] + cw * pr.p[0]) / 1e6
+          // 缓存写入价：官方单列成一档的模型（CSV 第 6 列）用自己的价，否则沿用输入价。
+          // 「表里没有」≠「免费」——绝不能把缺失当成 0。
+          const cwPrice = pr.cacheWrite !== null && pr.cacheWrite !== undefined ? pr.cacheWrite : pr.p[0]
+          costCache = (cr * pr.p[2] + cw * cwPrice) / 1e6
         }
         // Response-time evidence is ONLY a closed generation interval (chunk
         // finish or step pairing). The old user→assistant fallback spanned
@@ -954,7 +983,18 @@ function foldAppendBody(r, ev) {
           per[PER_LATENCY_BINS][bin] += 1
         }
         // 元数据总是更新为「最近一条事件」的取价结果（DeepSeek 峰谷价随事件时间变化）
-        if (pr) r.modelMeta.set(model, { matched: pr.matched, p: pr.p, peak: pr.peak || null, off: pr.off || null, ds: !!pr.ds, cu: pr.cacheUnknown === true })
+        if (pr) {
+          r.modelMeta.set(model, {
+            matched: pr.matched,
+            p: pr.p,
+            peak: pr.peak || null,
+            off: pr.off || null,
+            ds: !!pr.ds,
+            cu: pr.cacheUnknown === true,
+            // 缓存写入价（¥/M）：null = 没有独立价，沿用输入价口径
+            cw: pr.cacheWrite !== null && pr.cacheWrite !== undefined ? pr.cacheWrite : null
+          })
+        }
       }
       trackInterMsgGap(r, t)
       break
@@ -1407,6 +1447,8 @@ export function queryUsage(rollups, req, opts) {
     peak: m.peak || null,
     off: m.off || null,
     ds: !!m.ds,
+    // 缓存写入价（¥/M）：null = 没有独立价，沿用输入价口径
+    cacheWrite: m.cacheWritePrice !== undefined ? m.cacheWritePrice : null,
     // 该模型的缓存读取价在 CSV 里是空的：p[2] 是 0，但那是「未知」而不是「官方价 0」
     cacheUnknown: !!m.cacheUnknown
   }))
@@ -1475,6 +1517,7 @@ function mergeModel(map, model, per) {
   if (!g) {
     g = { id: model, calls: 0, input: 0, output: 0, cache: 0, cost: 0, matched: null, p: null,
       cacheRead: 0, cacheWrite: 0, billedInput: 0, cacheObserved: 0,
+      cacheWritePrice: null,
       responseMsSum: 0, timedCalls: 0, latencyBins: null }
     map.set(model, g)
   }
@@ -1721,6 +1764,8 @@ export function patchModelMeta(modelAgg, rollups) {
         if (mm.ds) g.ds = true
         // 任一事件算出的「缓存价未知」都保留：不同事件的取价可能落到不同行
         if (mm.cu) g.cacheUnknown = true
+        // 缓存写入价（¥/M）：null = 没有独立价，沿用输入价口径
+        if (mm.cw !== null && mm.cw !== undefined) g.cacheWritePrice = mm.cw
       }
     }
   }

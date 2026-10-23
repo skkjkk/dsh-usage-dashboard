@@ -208,6 +208,13 @@ export function PricingPopup(props) {
     if (i === 2 && r.cacheUnknown) return r.ds ? fmtPriceRange(r.off[i], r.peak[i]) + '?' : '未知'
     return r.ds ? fmtPriceRange(r.off[i], r.peak[i]) : (r.p ? fmtPrice(r.p[i]) : '-')
   }
+  // 缓存写入价：官方单列成一档的模型有自己的价；没有的按输入价计（不是免费）。
+  // 只有确实存在独立价的模型才多显示一列，避免给 295 个模型各加一列「同输入价」。
+  const hasCacheWrite = rows.some((r) => r.cacheWrite !== null && r.cacheWrite !== undefined)
+  const writeCell = (r) => {
+    if (r.cacheWrite === null || r.cacheWrite === undefined) return r.p ? fmtPrice(r.p[0]) : '-'
+    return fmtPrice(r.cacheWrite)
+  }
   return h('div', null,
     h('div', { className: 'pop-title' }, '模型定价匹配'),
     h('div', { className: 'pop-body' },
@@ -217,20 +224,23 @@ export function PricingPopup(props) {
       cacheUnknownUsed.length ? h('div', { className: 'pop-sec', style: { marginTop: 6 } },
         '缓存读取价未核到官方价：' + cacheUnknownUsed.length + ' 个模型（' + cacheUnknownUsed.map((r) => r.model).join('、') +
         '），本窗口约 ' + fmtIntl(pricing.cacheUnknownTokens || 0) + ' 缓存 token 按 ¥0 计——费用可能被低估。') : null,
-      hasDs ? h('div', { className: 'pop-sec', style: { marginTop: 6 } }, 'DeepSeek 现行两型号按峰谷计费：高峰 9:00-12:00、14:00-18:00（北京时间），空闲为高峰一半；表中 ¥a~b/M 为空闲~高峰。V4.1 Flash 新价自 2026-09-10 12:00 起生效；V4 Pro 自 2026-09-14 12:00 起路由到 Flash 并按 Flash 单价计费。') : null),
+      hasDs ? h('div', { className: 'pop-sec', style: { marginTop: 6 } }, 'DeepSeek 现行两型号按峰谷计费：高峰 9:00-12:00、14:00-18:00（北京时间），空闲为高峰一半；表中 ¥a~b/M 为空闲~高峰。V4.1 Flash 新价自 2026-09-10 12:00 起生效；V4 Pro 自 2026-09-14 12:00 起路由到 Flash 并按 Flash 单价计费。') : null,
+      hasCacheWrite ? h('div', { className: 'pop-sec', style: { marginTop: 6 } }, '「缓存写」列是缓存写入（建立缓存）的单价：官方单列成一档的模型用自己的价，其余按输入价计。') : null),
     h('table', null,
       h('thead', null, h('tr', null,
         h('th', null, '模型'),
         h('th', null, '匹配'),
         h('th', null, '输入'),
         h('th', null, '输出'),
-        h('th', null, '缓存'))),
+        h('th', null, '缓存'),
+        hasCacheWrite ? h('th', null, '缓存写') : null)),
       h('tbody', null, rows.map((r) => h('tr', { key: r.model },
         h('td', { className: 'mdl' }, r.model),
         h('td', null, r.matched || '未匹配'),
         h('td', null, cell(r, 0)),
         h('td', null, cell(r, 1)),
-        h('td', null, cell(r, 2)))))))
+        h('td', null, cell(r, 2)),
+        hasCacheWrite ? h('td', null, writeCell(r)) : null)))))
 }
 
 // 未匹配价格提醒：pricing.coverage < 100% 且确有未匹配行时，过滤栏右侧

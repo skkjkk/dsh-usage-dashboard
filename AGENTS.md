@@ -5,7 +5,7 @@ dsh-usage-dashboard — DSH (DeepSeek Harness) usage statistics dashboard plugin
 ## Project layout
 
 - `src/core/rollup.js` — **Pure aggregation engine** (no ctx, no IO): `foldSession(events)` materializes one compact per-session rollup (sparse hourly buckets with per-model token/cost detail + message counts + durations); `foldAppend(rollup, event)` applies ONE new event incrementally (byte-identical to a full refold — bench `[3]` asserts this); `queryUsage` / `queryDetail` / `queryCalendar` answer any window/filter in memory. `priceFor` lives here; `PRICES`/`VENDORS` are imported from `./pricing.js`.
-- `src/core/pricing.js` — **Generated** price + vendor table from `pricing/vibe-usage-model-pricing-extended.csv` (295 models, prices already in ¥/M tokens — no currency conversion)，另导出 `CACHE_PRICE_UNKNOWN`（CSV 第 5 列为空的模型集合）。`scripts/regenerate.cjs` prefers the extended CSV and only falls back to the legacy `pricing/vibe-usage-model-pricing.csv` (USD, × 7 → CNY) when the extended file is missing. Never edit by hand — change the CSV and run `npm run build`; it regenerates both `src/core/pricing.js` and `lib/core/pricing.js`.
+- `src/core/pricing.js` — **Generated** price + vendor table from `pricing/vibe-usage-model-pricing-extended.csv` (296 models, prices already in ¥/M tokens — no currency conversion)，另导出 `CACHE_PRICE_UNKNOWN`（CSV 第 5 列为空的模型集合）与 `CACHE_WRITE_PRICES`（CSV 第 6 列「缓存写入价」**显式填值**的模型；表里没有 = 沿用输入价口径，不是免费）。`scripts/regenerate.cjs` prefers the extended CSV and only falls back to the legacy `pricing/vibe-usage-model-pricing.csv` (USD, × 7 → CNY) when the extended file is missing. Never edit by hand — change the CSV and run `npm run build`; it regenerates both `src/core/pricing.js` and `lib/core/pricing.js`.
 - `src/core/{csv,query-params,session-files,cache-perms,errors}.js` — **host 侧纯逻辑**，靠 import 进 bundle（构建复制**全部** `src/core/*.js`）：`csvCell`/`buildCsv`（CSV 字段合法性 + 公式注入防护）、`parseListParam`/`parseQueryArgs`/`isLoopbackAddress` 与四个端点的 `normalize*Args`/`cacheKey`、`pickLogFile`、`tightenJsonFileModes`（旧缓存文件权限收紧，注入 fsp 才能单测），以及 `BusinessException`。它们此前藏在 `apply()` 体内或构建模板里，只能靠 smoke 端到端测（剩余任务 D2）；`cache-perms.js` 是剩余任务 F3。
 - `src/host.js` — Glue layer: **event-driven rollups** — init() loads each session ONCE (live sessions from the in-memory Session object, others via `persistence.readFrom`); `ctx.on('session/event')` streams every new event into the matching rollup via `foldAppend` (no disk reads while DSH runs); a 60s reconcile timer loads new sessions and drops removed ones; request-level cache (30s TTL aligned with the client poll, single-flight per key, **stale-while-revalidate on version mismatch** — streamed events bump the version but never clear entries); the settled rollup list is snapshotted for 5s so background revalidates don't re-list every session; pre-warm right after startup. Registers `/dash-api/usage|detail|calendar|export` (loopback-only by default).
 - `src/client/` — Client-half source: **real ESM modules** (valid JS, explicit imports, no implicit globals) that register `settings.section` (id `dashboard`, order 30, label "数据看板"); plain React + DOM charts. Layout: `index.js` (entry: `inject` + `apply(ctx)`), `react.js` (React/`h`), `host.js` (`/dash-api/*` bridge), `plugin.js` (package id + CSS tag id), `css.js` (stylesheet + idempotent injector), `theme.js`, `icons.js`, `format.js` (pure formatters), `chart-math.js` (pure heat/radar math), `hooks.js`, `primitives.js` (Segmented/Dropdown/ModelSelect/FilterBar/Popup/StatCard), `prefs.js`, `nav-icon.js`, `dashboard.js` (KPI rows + card grid), `cards/{trend,heat,radar,cache,calendar,records}.js`.
@@ -40,8 +40,8 @@ dsh-usage-dashboard — DSH (DeepSeek Harness) usage statistics dashboard plugin
 - **`lib/core/` 必须是 `src/core/` 的完整副本**：构建从 `readdirSync(src/core)` 取清单并校验每个相对 import 都落地。旧版只复制 `rollup.js`，于是 `rm -rf lib && npm run build` 产出的 `lib/core/rollup.js` import 悬空（`./errors.js` 仅因历史上被提交才存在）——`node --check` 过、CI 的 drift 检查也过，只有用户 import 时才炸。→ 构建期硬失败（反证：把复制改回单文件立即抛 `lib/core/rollup.js imports ./errors.js but that file was not written to lib/core/`）+ `test/build-artifacts.test.js` + `verify-pack` 的 dangling-import 扫描。
 - **解析外部输入的循环必须有边界**：损坏/截断的日志不能把诊断脚本挂死。`scripts/oneoff/diag-step-fields.mjs` 的 `firstFrame` 旧实现用 `for (;;)` 扫 zstd 块头，块头读数恒为 0 时 `v & 1` 永不成立、`p` 越界后 `buf[p]` 仍是 undefined → 死循环（审计 F26）。现在有 magic 校验 + 块头/载荷越界 + 块头上限，且 `firstFrame` 已导出给 `test/oneoff-diag.test.js` 断言「全 0 帧/截断帧立即抛错」。
 - **缓存读取价「未知」不能当成「已知为 ¥0」**：CSV 第 5 列为空 → 生成表里是 0 但会进 `CACHE_PRICE_UNKNOWN`，`queryUsage` 只把「本窗口确有缓存 token」的未知模型放进 `meta.pricing.cacheUnknownUsed/cacheUnknownTokens`，客户端另弹一枚琥珀徽标「缓存读取价未知，费用可能低估」（弹层表格里显示「未知」而不是 ¥0）。反过来，官方确认没有缓存计费的行写**显式 0**（`gpt-4` / `phi-4` / 免费模型），不算未知——**别为了让徽标消失把未知行填 0**，那就是审计 F23 的原始 bug。→ `test/pricing-cache-unknown.test.js`（含 `qoder-cn` 必须保持未匹配：它是 provider 名漏进 model 字段）。
-- **CACHE_FORMAT_VERSION 必须在任何取价/折叠语义变化时 bump**（成本已固化进磁盘缓存 rollup；**v20 = 2026-10-15 剩余任务 C3 的三处取价修正（ernie-4.5-turbo 0.56/2.24 → 0.8/3.2、gemini-1.5-pro 24.5/73.5 → 8.75/35（≤128k 基础档）、agnes-3.0-flash list 价 → 官方当前价 0/0/0）**；v19 = 2026-10-14 定价表补齐 30 行缓存读取价 + 修正 agnes-2.5-pro（0.03 → 0.315）+ 补录 spark-x2.5 / Qwen3.6-35B-A3B / Qwen3.8-27B**；v18 = 2026-10-14 seed cut 可跨启动续算（`seedCut`/`seedSkip`/`seededWithoutMarker` 入缓存），旧缓存缺这些字段且可能已计入继承前缀；v17 = 2026-10-13 `space-bunny` 基座由 0 改为收费价；v16 = 2026-10-13 补录 sakana-namazu；v15 = 2026-10-13 定价表补录 11 行（280 → 291）；v14 = 2026-10-13 取价归一新增 provider 作用域与市场后缀剥离；v13 = 2026-10-13 折叠状态 `_openSteps`/`_lastClosed`/`_lastMsgT`/`_lastUserT` 纳入往返；v12 = 2026-09-30 xAI 补录 grok-4-fast-reasoning / grok-4-fast-non-reasoning / grok-4.20 + kimi-k3 缓存命中价修正；v11 = 2026-09-30 官方全表复核：恢复 gpt-6-sol + 修正 gpt-5.6-terra 变体价；v10 = 2026-09-30 Claude/GPT/MiMo 新模型与 gpt-5.6-sol 促销价修正；v9 = fork-seed 切断 + usage 去重 + 日期后缀取价）→ 人工纪律，PR 描述检查。
-- **模型 id 归一必须在「剥出的名字精确命中」时才计价**（`modelIdCandidates`：原样 → 剥 provider 作用域 `provider:model` / `provider/model` → 剥市场后缀白名单 `-sg/-cn/-us/...`）。**市场后缀白名单绝不能扩大成通用剥后缀**：`-pro`/`-lite`/`-plus`/`-luna` 是模型名本身，通用剥会让 `gpt-5-pro` 被错按 `gpt-5` 计价。`-free` 的语义是「剥掉后按**基座**计价」——基座是收费的（`space-bunny` ¥1.05/4.2/0.21）还是免费的（`ling-3.1-flash` 0,0,0）都走同一条规则，**因此表里登记的是基座，不是 `-free` 名**；两种情形 bench `[0l]` 都有断言。→ bench `[0l]`（含反向断言）。
+- **CACHE_FORMAT_VERSION 必须在任何取价/折叠语义变化时 bump**（成本已固化进磁盘缓存 rollup；**v21 = 2026-10-23 MiniMax-M3.1-Flash 补录（¥1/4/0.1 + 缓存写 ¥1.25）+ space-bunny 改同一价目（厂商「未知」→MiniMax）+ 新增「缓存写入独立价」维度**；v20 = 2026-10-15 剩余任务 C3 的三处取价修正（ernie-4.5-turbo 0.56/2.24 → 0.8/3.2、gemini-1.5-pro 24.5/73.5 → 8.75/35（≤128k 基础档）、agnes-3.0-flash list 价 → 官方当前价 0/0/0）**；v19 = 2026-10-14 定价表补齐 30 行缓存读取价 + 修正 agnes-2.5-pro（0.03 → 0.315）+ 补录 spark-x2.5 / Qwen3.6-35B-A3B / Qwen3.8-27B**；v18 = 2026-10-14 seed cut 可跨启动续算（`seedCut`/`seedSkip`/`seededWithoutMarker` 入缓存），旧缓存缺这些字段且可能已计入继承前缀；v17 = 2026-10-13 `space-bunny` 基座由 0 改为收费价；v16 = 2026-10-13 补录 sakana-namazu；v15 = 2026-10-13 定价表补录 11 行（280 → 291）；v14 = 2026-10-13 取价归一新增 provider 作用域与市场后缀剥离；v13 = 2026-10-13 折叠状态 `_openSteps`/`_lastClosed`/`_lastMsgT`/`_lastUserT` 纳入往返；v12 = 2026-09-30 xAI 补录 grok-4-fast-reasoning / grok-4-fast-non-reasoning / grok-4.20 + kimi-k3 缓存命中价修正；v11 = 2026-09-30 官方全表复核：恢复 gpt-6-sol + 修正 gpt-5.6-terra 变体价；v10 = 2026-09-30 Claude/GPT/MiMo 新模型与 gpt-5.6-sol 促销价修正；v9 = fork-seed 切断 + usage 去重 + 日期后缀取价）→ 人工纪律，PR 描述检查。
+- **模型 id 归一必须在「剥出的名字精确命中」时才计价**（`modelIdCandidates`：原样 → 剥 provider 作用域 `provider:model` / `provider/model` → 剥市场后缀白名单 `-sg/-cn/-us/...`）。**市场后缀白名单绝不能扩大成通用剥后缀**：`-pro`/`-lite`/`-plus`/`-luna` 是模型名本身，通用剥会让 `gpt-5-pro` 被错按 `gpt-5` 计价。`-free` 的语义是「剥掉后按**基座**计价」——基座是收费的（`space-bunny` ¥1/4/0.1）还是免费的（`ling-3.1-flash` 0,0,0）都走同一条规则，**因此表里登记的是基座，不是 `-free` 名**；两种情形 bench `[0l]` 都有断言。→ bench `[0l]`（含反向断言）。
 - **`serializeRollup` / `deserializeRollup` 住在引擎**（`src/core/rollup.js`，纯数据变换），host 只读写文件。`_openSteps` 的 `generation.bucketEvts` 是指向桶 evts 数组的**活引用**：序列化只存 `(t, hk, evtIdx)`，反序列化必须重新绑回重建后的桶数组，否则 `closeStep` 失配 → 静默丢 activeMs。→ bench `[7]` 往返断言。
 - **`/dash-api/*` 默认只服务 loopback**（`isLoopbackAddress`：IPv4 / IPv6 / IPv4-mapped / 127.0.0.0/8）——宿主 webserver 自身无鉴权，不能假设绑定。逃生阀 `config.allowNonLoopback`。`dsh-mobile` 从 `127.0.0.1` 反代，不受影响。→ smoke "loopback guard"。
 - **请求缓存 key 必须带路由前缀**（`'usage|' + …`）：三个端点的 normalized 参数可以构造出逐字节相同的 JSON，无前缀即互相命中并返回错误结构。→ smoke "cache key namespace"。
@@ -64,6 +64,45 @@ dsh-usage-dashboard — DSH (DeepSeek Harness) usage statistics dashboard plugin
 - **客户端轮询在标签页隐藏时暂停**：`src/client/dashboard.js` 的 30s 轮询 + 三个卡片请求（`usage`/`calendar`/`records`）用 `hooks.js` 的纯函数 `isPollingPaused(document)` 判定，隐藏时跳过、重新可见时立即补一次刷新；**不要**退回「`refreshSeq` 只在筛选变化时自增」——那会让看着看板时数据不再自动更新。→ `test/client-pure.test.js`（含产物里必须有 `visibilitychange` listener 的接线断言）。
 - **客户端是模块树，不是被改写的片段**：`src/client/**` 必须保持合法 ESM（显式 `import`、无隐式全局、无 `ctx.interval(` / `styles.insert(`）。构建只允许用 esbuild 打包，**不得**恢复任何对客户端源码的正则/字符串改写。`plugin.js` 的 `PLUGIN_ID` 必须等于 `package.json` 的 `name`（构建期断言）。→ `scripts/client-check.mjs`（逐模块 `node --check` + 纯模块单测 + 真实 React SSR 渲染 + 产物 loader/slot 契约）。
 - **README 截图必须先匿名化**：`picture/*.png` 是公开发布的，而 fixture 带真实项目名（title）与 cwd 路径（id）。`scripts/capture-screenshots.mjs` 默认在渲染前把 44 个 id/title/label 重写成 `project-a…`（`detail.rows[].project` 存的是 title，按 id↔title 同映射），渲染后断言页面画不出真实标识（全部文本节点含 SVG `<text>` + `title`/`aria-label`/`placeholder`/`alt`，另有"盘符路径"兜底），失败则一张图都不写。`--raw` 仅供本地调试，**其产物不得提交**；`picture/` 只保留 README 引用的 6 张（脚本尾部自动 prune，`--keep-all` 退出）。→ 脚本内 leak 断言（反证：把匿名化改 no-op 即抛 `anonymization leak`）。
+- **「缓存写入」是第 4 个计费维度，不能退回「一律按输入价」**：定价 CSV 有**可选的第 6 列**「缓存写入(¥/M)」
+  （MiniMax-M3.1-Flash 的官方价目是 输入 ¥1 / 输出 ¥4 / 缓存读 ¥0.1 / **缓存写 ¥1.25**——缓存写入被官方
+  **单列成一档**，不等于输入价）。生成表 `CACHE_WRITE_PRICES` 只登记**显式填值**的模型；引擎
+  `priceFor().cacheWrite` 的三态语义是硬约定：**有值 = 用它**；**`null` = 没有独立价，沿用历史口径
+  「按输入价」**；**`0` = 官方确认免费**。「表里没有」≠「免费」——把缺失当 0 会把费用算低。
+  缓存**读取**价（第 5 列）的三态语义不变且**与本维度互不影响**（第 5 列空 = 未核到官方价 → 进
+  `CACHE_PRICE_UNKNOWN` + UI 弹「费用可能低估」；显式 0 = 已知免费）。→ `test/pricing-cache-write.test.js`
+  （含「按输入价计会得到 1.0、按独立价计必须得到 1.25」的反向断言）+ bench `[4b]` + 构建期自检
+  （`parsePricingCsv` 的「留空 vs 显式 0」用例）。
+- **价格变更必须 bump `CACHE_FORMAT_VERSION`**（成本已固化进磁盘缓存 rollup）：**v21 = 2026-10-23
+  MiniMax-M3.1-Flash 补录（¥1/4/0.1 + 缓存写 ¥1.25）+ space-bunny 改同一价目（厂商「未知」→MiniMax）
+  + 引擎新增「缓存写入独立价」维度**；v20 = 2026-10-15 C3 的三处取价修正；v19 = 2026-10-14 补齐 30 行缓存
+  读取价 + 修正 agnes-2.5-pro + 补录 spark-x2.5 / Qwen3.6-35B-A3B / Qwen3.8-27B；v18 = 2026-10-14 seed cut
+  可跨启动续算；v17 = 2026-10-13 `space-bunny` 基座由 0 改为收费价；v16 = 2026-10-13 补录 sakana-namazu；
+  v15 = 2026-10-13 定价表补录 11 行；v14 = 2026-10-13 取价归一新增 provider 作用域与市场后缀剥离；
+  v13 = 2026-10-13 折叠状态纳入往返；v12 = 2026-09-30 xAI 补录 + kimi-k3 缓存命中价修正；
+  v11 = 2026-09-30 官方全表复核；v10 = 2026-09-30 Claude/GPT/MiMo 新模型与促销价修正；
+  v9 = fork-seed 切断 + usage 去重 + 日期后缀取价）→ 人工纪律，PR 描述检查。
+
+## v0.3.23 变更摘要（2026-10-23）
+
+**定价补录 + 新增「缓存写入」计费维度**（**CACHE_FORMAT_VERSION 20 → 21**）。依据：
+[MiniMax 开放平台定价概览](https://platform.minimax.cn/docs/pricing/overview)（人民币直取，不经美元换算），
+逐条见 `pricing/PRICING_VERIFICATION_REPORT.md` §5。
+
+1. **`minimax-m3.1-flash` 补录**：官方价 **输入 ¥1.00 / 输出 ¥4.00 / 缓存读取 ¥0.10**（国际站
+   $0.15/$0.60/$0.015 自洽）。此前该 id 完全未收录 → 本机所有 M3.1-Flash 调用计 ¥0。
+2. **`space-bunny` 改同一价目**：它是 M3.1 Flash 的**路由别名**（workbuddy / workbuddy2api-cn 在报），
+   原来按上游 opencode-go 的 USD 价 ×7 推成 ¥1.05/4.2/0.21、厂商写作「未知」→ 现为 **¥1/4/0.1**、
+   厂商 **MiniMax**。
+3. **新增「缓存写入」维度**：官方把缓存写入**单列成一档**（**¥1.25/M**，≠ 输入价 ¥1/M）。定价 CSV 增加
+   **可选第 6 列**；`CACHE_WRITE_PRICES` 只登记显式填值的模型；`priceFor().cacheWrite` 三态 =
+   有值用它 / **`null` 表示沿用输入价** / `0` 表示官方免费。引擎计费 `costCache = cr*p[2] + cw*cwPrice`。
+4. **前端**：定价弹层新增「缓存写」列，**仅在确有模型有独立价时出现**（否则 295 行各加一列同输入价没意义）。
+5. **守卫**：新增 `test/pricing-cache-write.test.js`（6 条）+ bench `[4b]`（含「按输入价算是 1.0、按独立价
+   必须是 1.25」的反向断言）+ 构建期自检（CSV「留空 vs 显式 0」的区分）+ 渲染快照
+   `test/snapshots/pricing-popup-cache-write.txt`。
+6. **未改**：老型号 `minimax-m3` / `minimax-m2.7` 等价格不动（官方 M3 的「≤512k 永久五折」档与现表一致）；
+   M3.1-Flash 的 >512k 阶梯档**不落表**（插件拿不到 prompt 长度分布，阶梯计价未实现，见 tripwire）。
 
 ## v0.3.22 变更摘要（2026-10-15）
 

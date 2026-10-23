@@ -460,3 +460,59 @@ OpenAI 于 2026年7月30日将 GPT-5.6 Luna 降价 80%，但 CSV 使用了原价
 **方法论备注**：本轮三个"已改"项都是**官方页原文**（千帆价格页正文、Google 归档页表格、Sapiens wiki 的 List/Current 双列），
 不是第三方目录；`ernie-4.5-turbo` 的「整行 7 折」与 `agnes-3.0-flash` 的「list vs current 混用」是两条可复用的判定线索。
 
+---
+
+## 五、MiniMax-M3.1-Flash / space-bunny 与「缓存写入独立价」（2026-10-23，`CACHE_FORMAT_VERSION` 20 → 21）
+
+### 5.1 背景
+
+本机 DSH 配置里 `MiniMax-M3.1-Flash` 与 `space-bunny` 两个 id 都在被调用（provider：`hcnsec` /
+`qoder` 报 `MiniMax-M3.1-Flash`，`workbuddy` / `workbuddy2api-cn` 报 `space-bunny` / `cn:space-bunny`），
+但表里**一个都没有**：M3.1-Flash 未收录，`space-bunny` 那一行是按上游 opencode-go 的 USD 价（×7）
+推的 ¥1.05/4.2/0.21，厂商写作「未知」。
+
+### 5.2 官方价（人民币直取，不经美元换算）
+
+[MiniMax 开放平台定价概览](https://platform.minimax.cn/docs/pricing/overview)「语言模型」表
+（2026-10-23 核）：
+
+| 模型 | 输入(¥/M) | 输出(¥/M) | 缓存读取(¥/M) | 缓存写入(¥/M) |
+| --- | --- | --- | --- | --- |
+| **MiniMax-M3.1-Flash** | **1.00** | **4.00** | **0.10** | **1.25** |
+
+国际站同一张表（[platform.minimax.io](https://platform.minimax.io/docs/pricing/overview)）为
+$0.15 / $0.60 / $0.015 —— 与人民币表自洽（×7 ≈ 1.05 / 4.20 / 0.105，取整到 1.00 / 4.00 / 0.10）。
+**按「国内模型必须查官方人民币价」的口径，本表采用人民币值。**
+
+### 5.3 已改
+
+| 行 | 原值（输入/输出/缓存读） | 现值（输入/输出/缓存读/缓存写） | 理由 |
+| --- | --- | --- | --- |
+| `minimax-m3.1-flash`（**新增**） | — | **1 / 4 / 0.1 / 1.25** | 官方现行价目；此前该 id 完全未收录 → 计 ¥0 |
+| `space-bunny` | 1.05 / 4.2 / 0.21（厂商「未知」） | **1 / 4 / 0.1 / 1.25**（厂商 **MiniMax**） | space-bunny 是 M3.1 Flash 的**路由别名**（不是独立型号），沿用同一价目 |
+
+### 5.4 「缓存写入」是新增的第 4 个计费维度
+
+历史口径只有三列（输入 / 输出 / 缓存读取），且**缓存写入一律按基础输入价计**
+（`costCache = cr*p[2] + cw*p[0]`）。MiniMax 官方把缓存写入**单列成一档**，且**不等于**输入价
+（¥1.25 vs ¥1.00），因此：
+
+- 定价 CSV 增加**可选的第 6 列**「缓存写入(¥/M)」；
+- 填了值 → 该模型按这个价计缓存写入；**留空 → 沿用历史口径（按输入价），不是「免费」**；
+- 引擎新增 `priceFor().cacheWrite` 字段：`null` = 没有独立价（回退到输入价），
+  `0` = 官方确认免费（与 `null` 语义不同）。`CACHE_WRITE_PRICES` 只登记显式填值的模型。
+
+> **口径不变的部分**：缓存**读取**价（第 5 列）语义完全不变——留空 = 「未核到官方价」，
+> 进 `CACHE_PRICE_UNKNOWN`、UI 弹「费用可能低估」；显式 0 = 官方确认免费。**两个维度互不影响**
+> （`test/pricing-cache-write.test.js` 钉住这条）。
+
+### 5.5 未改 / 存疑
+
+- `minimax-m3`（¥2.1/8.4/0.42）与 `minimax-m2.7` 等老型号**不动**：官方表里的 M3 是
+  「≤512k 输入 tokens 永久五折」档（¥4.20→¥2.10），与现表一致；M3.1-Flash 另有 >512k 档
+  （¥2.10→¥4.20），但本插件拿不到 prompt 长度分布、阶梯计价未实现（见 AGENTS tripwire），
+  故 M3.1-Flash 一律取基础档并在此记明。
+- **space-bunny 的厂商归属**：从「未知」改为「MiniMax」。依据是它是 M3.1 Flash 的路由别名
+  （workbuddy 目录里 `space-bunny` 与 `minimax-m3.1-flash` 并列，且官方 blog
+  《MiniMax M3.1 Flash 正式发布：Space Bunny 揭晓》即以 Space Bunny 指代该模型）。
+

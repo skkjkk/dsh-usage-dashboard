@@ -83,7 +83,8 @@ test('priceFor(): 只在「剥出的名字精确命中」时计价', () => {
   assert.equal(priceFor('deepseek-v4-prototype'), null)
 
   // -free 的语义是「剥掉后按基座计价」：基座收费则收费，基座免费则 0
-  assert.deepEqual(priceFor('space-bunny-free').p, [1.05, 4.2, 0.21])
+  // space-bunny 是 MiniMax M3.1 Flash 的路由别名 → 与 minimax-m3.1-flash 同价（¥1/4/0.1）
+  assert.deepEqual(priceFor('space-bunny-free').p, [1, 4, 0.1])
   assert.deepEqual(priceFor('ling-3.1-flash-free').p, [0, 0, 0])
 
   // provider 作用域 / 日期后缀：命中基础型号，命中不了仍是 null
